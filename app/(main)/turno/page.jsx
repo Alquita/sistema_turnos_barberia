@@ -55,39 +55,66 @@ function getHorariosParaDia(fecha, excepcionesMap = {}) {
 // bloqueos = { dias: Set de fechas bloqueadas enteras, horas: { [fecha]: ['HH:MM'] } }
 const BLOQUEOS_VACIOS = { dias: new Set(), horas: {} }
 
-function getFechasDisponibles(excepcionesMap = {}, bloqueos = BLOQUEOS_VACIOS) {
+const DIAS_A_MOSTRAR = 14
+
+// ocupadosPorFecha = { [fecha]: ['HH:MM'] } con las horas reales que ocupa cada turno
+function getFechasDisponibles(excepcionesMap = {}, bloqueos = BLOQUEOS_VACIOS, ocupadosPorFecha = {}) {
   const fechas = []
   // El día de la semana sale del mismo string de la fecha (antes se mezclaba
   // getDay() local con toISOString() en UTC y de noche se corrían los días)
-  for (const fecha of proximasFechas(14)) {
+  for (const fecha of proximasFechas(DIAS_A_MOSTRAR)) {
     // Lunes a sábado
     if (!esDiaLaboral(fecha)) continue
     // Día bloqueado entero: no aparece
     if (bloqueos.dias.has(fecha)) continue
     const horarios = getHorariosParaDia(fecha, excepcionesMap)
     const horasBloqueadas = bloqueos.horas[fecha] || []
-    const hayDisponibles = horarios.some(h => !esTurnoDeshabilitado(fecha, h) && !horasBloqueadas.includes(h))
+    const horasOcupadas = ocupadosPorFecha[fecha] || []
+    // El día aparece solo si le queda al menos un horario que no esté pasado,
+    // bloqueado ni ocupado
+    const hayDisponibles = horarios.some(h =>
+      !esTurnoDeshabilitado(fecha, h) && !horasBloqueadas.includes(h) && !horasOcupadas.includes(h)
+    )
     if (hayDisponibles) fechas.push(fecha)
   }
   return fechas
 }
 
-// Horas ocupadas de una fecha: cada turno ocupa sus horas reales
+// Horas que ocupa un turno según la duración de su servicio
 // (un turno de 3h a las 16:00 ocupa 16, 17 y 18)
+function horasDeTurno(t) {
+  const srv = SERVICIOS.find(s => s.id === t.servicio)
+  return horasQueOcupa(t.hora, srv?.duracion || 1)
+}
+
+// Horas ocupadas de una fecha
 async function traerOcupados(fecha) {
   const res = await fetch(`/api/disponibilidad?fecha=${fecha}`)
   const data = await res.json()
   const horas = []
-  data.ocupados?.forEach(t => {
-    const srv = SERVICIOS.find(s => s.id === t.servicio)
-    horasQueOcupa(t.hora, srv?.duracion || 1).forEach(h => horas.push(h))
-  })
+  data.ocupados?.forEach(t => horasDeTurno(t).forEach(h => horas.push(h)))
   return [...new Set(horas)]
+}
+
+// Horas ocupadas de los próximos 14 días en una sola consulta.
+// Devuelve { [fecha]: ['HH:MM'] }
+async function traerOcupadosRango() {
+  const rango = proximasFechas(DIAS_A_MOSTRAR)
+  const res = await fetch(`/api/disponibilidad?desde=${rango[0]}&hasta=${rango[rango.length - 1]}`)
+  const data = await res.json()
+  if (!res.ok) throw new Error(data.error || 'Error al traer ocupados')
+
+  const porFecha = {}
+  data.ocupados?.forEach(t => {
+    if (!porFecha[t.fecha]) porFecha[t.fecha] = new Set()
+    horasDeTurno(t).forEach(h => porFecha[t.fecha].add(h))
+  })
+  return Object.fromEntries(Object.entries(porFecha).map(([f, horas]) => [f, [...horas]]))
 }
 
 // Bloqueos del barbero para los próximos 14 días (solo fecha y hora son públicas)
 async function traerBloqueos() {
-  const rango = proximasFechas(14)
+  const rango = proximasFechas(DIAS_A_MOSTRAR)
   const { data, error } = await supabase
     .from('bloqueos')
     .select('fecha, hora')
@@ -123,6 +150,10 @@ export default function Turno() {
   const [ahora, setAhora] = useState(getNowArgentina())
   const [excepciones, setExcepciones] = useState({})
   const [bloqueos, setBloqueos] = useState(BLOQUEOS_VACIOS)
+  const [ocupadosPorFecha, setOcupadosPorFecha] = useState({})
+  // Hasta que lleguen bloqueos y ocupados no mostramos fechas, así no aparecen
+  // días llenos que después desaparecen
+  const [cargandoFechas, setCargandoFechas] = useState(true)
 
   useEffect(() => {
     const interval = setInterval(() => {
@@ -143,9 +174,18 @@ export default function Turno() {
   }, [])
 
   useEffect(() => {
-    traerBloqueos()
-      .then(setBloqueos)
-      .catch(err => console.error('Error al traer bloqueos:', err))
+    // Cada uno por separado: si falla uno, el otro igual se aplica.
+    // Si fallan, las fechas se muestran igual y la vista del día + /api/reserva
+    // siguen frenando los horarios tomados.
+    Promise.allSettled([
+      traerBloqueos().then(setBloqueos),
+      traerOcupadosRango().then(setOcupadosPorFecha),
+    ]).then(resultados => {
+      resultados.forEach(r => {
+        if (r.status === 'rejected') console.error('Error al traer disponibilidad:', r.reason)
+      })
+      setCargandoFechas(false)
+    })
   }, [])
 
   const [dropdownOpen, setDropdownOpen] = useState(false)
@@ -187,7 +227,7 @@ export default function Turno() {
     } catch {}
   }, [])
 
-  const fechas = getFechasDisponibles(excepciones, bloqueos)
+  const fechas = getFechasDisponibles(excepciones, bloqueos, ocupadosPorFecha)
   const horarios = getHorariosParaDia(form.fecha, excepciones)
   const horasBloqueadasDia = bloqueos.horas[form.fecha] || []
   const duracionSel = SERVICIOS.find(s => s.id === form.servicio)?.duracion || 1
@@ -254,12 +294,20 @@ export default function Turno() {
       if (res.status === 409) {
         toast.error(data.error || 'Ese turno ya fue reservado. Elegí otro horario.')
         setForm(prev => ({ ...prev, hora: '' }))
-        // Volvemos a traer el estado real de esa fecha (turnos y bloqueos)
+        // Volvemos a traer el estado real (turnos de esa fecha, bloqueos y
+        // ocupados del rango para que la grilla de fechas también se actualice)
         const fechaRechazada = form.fecha
-        Promise.all([traerOcupados(fechaRechazada), traerBloqueos()])
-          .then(([horas, bloq]) => {
+        Promise.all([traerOcupados(fechaRechazada), traerBloqueos(), traerOcupadosRango()])
+          .then(([horas, bloq, ocupadosRango]) => {
             setHorariosOcupados(horas)
             setBloqueos(bloq)
+            setOcupadosPorFecha(ocupadosRango)
+            // Si con eso el día se llenó, sale de la grilla: lo deseleccionamos
+            const sigue = getFechasDisponibles(excepciones, bloq, ocupadosRango).includes(fechaRechazada)
+            if (!sigue) {
+              setForm(prev => prev.fecha === fechaRechazada ? { ...prev, fecha: '', hora: '' } : prev)
+              toast.error('Ese día ya no tiene horarios libres. Elegí otro.')
+            }
           })
           .catch(err => console.error('Error al refrescar disponibilidad:', err))
       } else {
@@ -311,6 +359,12 @@ export default function Turno() {
     } catch {}
 
     setHorariosOcupados(prev => [...new Set([...prev, ...horasARevisar])])
+    // Si reserva otro turno, la grilla de fechas ya tiene en cuenta este
+    const fechaReservada = form.fecha
+    setOcupadosPorFecha(prev => ({
+      ...prev,
+      [fechaReservada]: [...new Set([...(prev[fechaReservada] || []), ...horasARevisar])],
+    }))
     setEnviado(true)
     setCargando(false)
   }
@@ -455,20 +509,26 @@ export default function Turno() {
 
           <div className={styles.field}>
             <label className={styles.label}>Fecha</label>
-            <div className={styles.fechasGrid}>
-              {fechas.map(f => {
-                const d = new Date(f + 'T00:00:00')
-                return (
-                  <button type="button" key={f}
-                    onClick={() => setForm({...form, fecha: f, hora: ''})}
-                    className={`${styles.fechaBtn} ${form.fecha === f ? styles.fechaBtnActive : ''}`}>
-                    <span className={styles.fechaDia}>{DIAS_ES[d.getDay()]}</span>
-                    <span className={styles.fechaNum}>{d.getDate()}</span>
-                    <span className={styles.fechaMes}>{MESES_ES[d.getMonth()]}</span>
-                  </button>
-                )
-              })}
-            </div>
+            {cargandoFechas ? (
+              <p className={styles.hint}>Cargando fechas...</p>
+            ) : fechas.length === 0 ? (
+              <p className={styles.hint}>No hay turnos libres en las próximas 2 semanas.</p>
+            ) : (
+              <div className={styles.fechasGrid}>
+                {fechas.map(f => {
+                  const d = new Date(f + 'T00:00:00')
+                  return (
+                    <button type="button" key={f}
+                      onClick={() => setForm({...form, fecha: f, hora: ''})}
+                      className={`${styles.fechaBtn} ${form.fecha === f ? styles.fechaBtnActive : ''}`}>
+                      <span className={styles.fechaDia}>{DIAS_ES[d.getDay()]}</span>
+                      <span className={styles.fechaNum}>{d.getDate()}</span>
+                      <span className={styles.fechaMes}>{MESES_ES[d.getMonth()]}</span>
+                    </button>
+                  )
+                })}
+              </div>
+            )}
           </div>
 
           {form.fecha && (
