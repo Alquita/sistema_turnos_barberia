@@ -1,4 +1,5 @@
 import crypto from 'crypto'
+import { verificarToken } from '@/lib/barberoAuth'
 
 export async function POST(req) {
   const { password } = await req.json()
@@ -15,21 +16,11 @@ export async function POST(req) {
   return Response.json({ token })
 }
 
+// Valida el token guardado en el panel (misma lógica que el resto de las rutas)
 export async function GET(req) {
-  const auth = req.headers.get('authorization')?.replace('Bearer ', '')
-  if (!auth) return Response.json({ error: 'No autorizado' }, { status: 401 })
-
-  const [timestamp, signature] = auth.split(':')
-  if (!timestamp || !signature) return Response.json({ error: 'Token inválido' }, { status: 401 })
-
-  const age = Date.now() - parseInt(timestamp)
-  if (age > 24 * 60 * 60 * 1000) return Response.json({ error: 'Token expirado' }, { status: 401 })
-
-  const expected = crypto.createHmac('sha256', process.env.BARBERO_PASSWORD)
-    .update(`${timestamp}:${process.env.BARBERO_PASSWORD}`)
-    .digest('hex')
-
-  if (signature !== expected) return Response.json({ error: 'Token inválido' }, { status: 401 })
+  if (!verificarToken(req.headers.get('authorization'))) {
+    return Response.json({ error: 'Token inválido o expirado' }, { status: 401 })
+  }
 
   return Response.json({ valid: true })
 }

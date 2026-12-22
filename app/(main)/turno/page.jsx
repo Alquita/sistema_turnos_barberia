@@ -4,6 +4,7 @@ import { useState, useEffect, useRef } from 'react'
 import emailjs from '@emailjs/browser'
 import toast from 'react-hot-toast'
 import { supabase } from '../../../lib/supabase'
+import { horasQueOcupa } from '../../../lib/slots'
 import styles from './turno.module.css'
 
 const SERVICIOS = [
@@ -58,7 +59,10 @@ function getHorariosParaDia(fecha, excepcionesMap = {}) {
   return horariosTarde
 }
 
-function getFechasDisponibles(excepcionesMap = {}) {
+// bloqueos = { dias: Set de fechas bloqueadas enteras, horas: { [fecha]: ['HH:MM'] } }
+const BLOQUEOS_VACIOS = { dias: new Set(), horas: {} }
+
+function getFechasDisponibles(excepcionesMap = {}, bloqueos = BLOQUEOS_VACIOS) {
   const fechas = []
   const ahora = getNowArgentina()
   for (let i = 0; i < 14; i++) {
@@ -67,19 +71,53 @@ function getFechasDisponibles(excepcionesMap = {}) {
     const dia = d.getDay()
     if (dia >= 2 && dia <= 6) {
       const fecha = d.toISOString().split('T')[0]
+      // Día bloqueado entero: no aparece
+      if (bloqueos.dias.has(fecha)) continue
       const horarios = getHorariosParaDia(fecha, excepcionesMap)
-      const hayDisponibles = horarios.some(h => !esTurnoDeshabilitado(fecha, h))
+      const horasBloqueadas = bloqueos.horas[fecha] || []
+      const hayDisponibles = horarios.some(h => !esTurnoDeshabilitado(fecha, h) && !horasBloqueadas.includes(h))
       if (hayDisponibles) fechas.push(fecha)
     }
   }
   return fechas
 }
 
-function calcularHorasBloqueadas(horaInicio, duracion, fecha, excepcionesMap = {}) {
-  const todos = getHorariosParaDia(fecha, excepcionesMap)
-  const idx = todos.indexOf(horaInicio)
-  if (idx === -1) return [horaInicio]
-  return todos.slice(idx, idx + duracion)
+// Horas ocupadas de una fecha: cada turno ocupa sus horas reales
+// (un turno de 3h a las 16:00 ocupa 16, 17 y 18)
+async function traerOcupados(fecha) {
+  const res = await fetch(`/api/disponibilidad?fecha=${fecha}`)
+  const data = await res.json()
+  const horas = []
+  data.ocupados?.forEach(t => {
+    const srv = SERVICIOS.find(s => s.id === t.servicio)
+    horasQueOcupa(t.hora, srv?.duracion || 1).forEach(h => horas.push(h))
+  })
+  return [...new Set(horas)]
+}
+
+// Bloqueos del barbero para los próximos 14 días (solo fecha y hora son públicas)
+async function traerBloqueos() {
+  const hoy = getNowArgentina()
+  const hasta = new Date(hoy)
+  hasta.setDate(hoy.getDate() + 13)
+  const { data, error } = await supabase
+    .from('bloqueos')
+    .select('fecha, hora')
+    .gte('fecha', hoy.toISOString().split('T')[0])
+    .lte('fecha', hasta.toISOString().split('T')[0])
+  if (error) throw error
+
+  const dias = new Set()
+  const horas = {}
+  data?.forEach(b => {
+    if (b.hora === null) {
+      dias.add(b.fecha)
+    } else {
+      if (!horas[b.fecha]) horas[b.fecha] = []
+      horas[b.fecha].push(b.hora.slice(0, 5))
+    }
+  })
+  return { dias, horas }
 }
 
 const DIAS_ES = ['Dom', 'Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb']
@@ -96,6 +134,7 @@ export default function Turno() {
   const [cargando, setCargando] = useState(false)
   const [ahora, setAhora] = useState(getNowArgentina())
   const [excepciones, setExcepciones] = useState({})
+  const [bloqueos, setBloqueos] = useState(BLOQUEOS_VACIOS)
 
   useEffect(() => {
     const interval = setInterval(() => {
@@ -113,6 +152,12 @@ export default function Turno() {
         data?.forEach(e => { map[e.fecha] = e.horarios })
         setExcepciones(map)
       })
+  }, [])
+
+  useEffect(() => {
+    traerBloqueos()
+      .then(setBloqueos)
+      .catch(err => console.error('Error al traer bloqueos:', err))
   }, [])
 
   const [dropdownOpen, setDropdownOpen] = useState(false)
@@ -154,27 +199,27 @@ export default function Turno() {
     } catch {}
   }, [])
 
-  const fechas = getFechasDisponibles(excepciones)
+  const fechas = getFechasDisponibles(excepciones, bloqueos)
   const horarios = getHorariosParaDia(form.fecha, excepciones)
+  const horasBloqueadasDia = bloqueos.horas[form.fecha] || []
+  const duracionSel = SERVICIOS.find(s => s.id === form.servicio)?.duracion || 1
+
+  // El servicio elegido entra a hora h si todas sus horas corridas existen ese día
+  // y ninguna está ocupada ni bloqueada
+  function servicioEntra(h) {
+    return horasQueOcupa(h, duracionSel).every(x =>
+      horarios.includes(x) && !horariosOcupados.includes(x) && !horasBloqueadasDia.includes(x)
+    )
+  }
 
   useEffect(() => {
     if (!form.fecha) return
-    const fetchOcupados = async () => {
-      const res = await fetch(`/api/disponibilidad?fecha=${form.fecha}`)
-      const data = await res.json()
-
-      const bloqueados = []
-      data.ocupados?.forEach(t => {
-        const horaBase = t.hora.slice(0, 5)
-        const srv = SERVICIOS.find(s => s.id === t.servicio)
-        const duracion = srv?.duracion || 1
-        const horas = calcularHorasBloqueadas(horaBase, duracion, form.fecha, excepciones)
-        horas.forEach(h => bloqueados.push(h))
-      })
-
-      setHorariosOcupados([...new Set(bloqueados)])
-    }
-    fetchOcupados()
+    // Si el usuario cambia de fecha antes de que llegue la respuesta, se descarta
+    let vigente = true
+    traerOcupados(form.fecha)
+      .then(horas => { if (vigente) setHorariosOcupados(horas) })
+      .catch(err => console.error('Error al traer ocupados:', err))
+    return () => { vigente = false }
   }, [form.fecha])
 
   useEffect(() => {
@@ -204,9 +249,7 @@ export default function Turno() {
 
     setCargando(true)
 
-    const servicioSel = SERVICIOS.find(s => s.id === form.servicio)
-    const duracion = servicioSel?.duracion || 1
-    const horasARevisar = calcularHorasBloqueadas(form.hora, duracion, form.fecha, excepciones)
+    const horasARevisar = horasQueOcupa(form.hora, duracionSel)
 
     const telefonoCompleto = `${paisSeleccionado.valor}${form.telefono}`
 
@@ -222,8 +265,15 @@ export default function Turno() {
     if (!data.success) {
       if (res.status === 409) {
         toast.error(data.error || 'Ese turno ya fue reservado. Elegí otro horario.')
-        setHorariosOcupados(prev => [...new Set([...prev, ...horasARevisar])])
         setForm(prev => ({ ...prev, hora: '' }))
+        // Volvemos a traer el estado real de esa fecha (turnos y bloqueos)
+        const fechaRechazada = form.fecha
+        Promise.all([traerOcupados(fechaRechazada), traerBloqueos()])
+          .then(([horas, bloq]) => {
+            setHorariosOcupados(horas)
+            setBloqueos(bloq)
+          })
+          .catch(err => console.error('Error al refrescar disponibilidad:', err))
       } else {
         toast.error(data.error || 'Hubo un error al guardar. Intentá de nuevo.')
       }
@@ -443,7 +493,9 @@ export default function Turno() {
                   {horarios.map(h => {
                     const ocupado = horariosOcupados.includes(h)
                     const pasado = esTurnoDeshabilitado(form.fecha, h)
-                    const deshabilitado = ocupado || pasado
+                    // noEntra cubre: bloqueado, o al servicio le faltan horas / alguna está ocupada
+                    const noEntra = !servicioEntra(h)
+                    const deshabilitado = ocupado || pasado || noEntra
                     return (
                       <button type="button" key={h}
                         disabled={deshabilitado}
@@ -451,7 +503,7 @@ export default function Turno() {
                         className={`${styles.horarioBtn} ${deshabilitado ? styles.horarioBtnOcupado : ''} ${form.hora === h ? styles.horarioBtnActive : ''}`}>
                         {h}
                         {ocupado && <span className={styles.ocupadoTag}>Ocupado</span>}
-                        {!ocupado && pasado && <span className={styles.ocupadoTag}>No disp.</span>}
+                        {!ocupado && (pasado || noEntra) && <span className={styles.ocupadoTag}>No disp.</span>}
                       </button>
                     )
                   })}

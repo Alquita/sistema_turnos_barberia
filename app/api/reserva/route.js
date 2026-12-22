@@ -1,13 +1,9 @@
 import { supabaseAdmin as supabase } from '@/lib/supabaseAdmin'
+import { getNowArgentina, getHorariosParaFecha, getBloqueos } from '@/lib/horarios'
+import { DURACIONES, horasQueOcupa, entraEnHorarios } from '@/lib/slots'
 
-const DURACIONES = {
-  corte: 1, corte_barba: 1, barba: 1,
-  globales: 3, mechas: 3, permanente: 3,
-}
-
-function getNowArgentina() {
-  return new Date(Date.now() - 3 * 60 * 60 * 1000)
-}
+const REGEX_FECHA = /^\d{4}-\d{2}-\d{2}$/
+const REGEX_HORA = /^([01]\d|2[0-3]):[0-5]\d$/
 
 function esTurnoDeshabilitado(fecha, hora) {
   const ahora = getNowArgentina()
@@ -15,29 +11,6 @@ function esTurnoDeshabilitado(fecha, hora) {
   const turno = new Date(fecha + 'T00:00:00')
   turno.setHours(h, m, 0, 0)
   return (turno.getTime() - ahora.getTime()) < 30 * 60 * 1000
-}
-
-async function getHorariosParaFecha(fecha) {
-  const { data } = await supabase
-    .from('excepciones_horarios')
-    .select('horarios')
-    .eq('fecha', fecha)
-    .single()
-  if (data) return data.horarios
-
-  const horariosTarde = ['16:00', '17:00', '18:00', '19:00', '20:00']
-  const horariosMañana = ['08:00', '09:00', '10:00', '11:00']
-  const dia = new Date(fecha + 'T00:00:00').getDay()
-  if (dia === 6) return ['08:00', '09:00', '10:00', '11:00', '14:00', '15:00']
-  if (dia === 2 || dia === 4) return [...horariosMañana, ...horariosTarde]
-  return horariosTarde
-}
-
-async function calcularHorasBloqueadas(horaInicio, duracion, fecha) {
-  const todos = await getHorariosParaFecha(fecha)
-  const idx = todos.indexOf(horaInicio)
-  if (idx === -1) return [horaInicio]
-  return todos.slice(idx, idx + duracion)
 }
 
 export async function POST(req) {
@@ -48,21 +21,61 @@ export async function POST(req) {
     return Response.json({ error: 'Faltan campos obligatorios' }, { status: 400 })
   }
 
+  if (typeof fecha !== 'string' || !REGEX_FECHA.test(fecha) || typeof hora !== 'string' || !REGEX_HORA.test(hora)) {
+    return Response.json({ error: 'Fecha u hora inválida' }, { status: 400 })
+  }
+
   if (esTurnoDeshabilitado(fecha, hora)) {
     return Response.json({ error: 'El horario seleccionado ya no está disponible.' }, { status: 400 })
   }
 
   const duracion = DURACIONES[servicio] || 1
-  const horasARevisar = await calcularHorasBloqueadas(hora, duracion, fecha)
+  const horariosDia = await getHorariosParaFecha(fecha)
 
-  const { data: existentes } = await supabase
+  // La hora tiene que existir en los horarios de ese día (excepción o default)
+  if (!horariosDia.includes(hora)) {
+    return Response.json({ error: 'Ese horario no está disponible. Elegí otro.' }, { status: 409 })
+  }
+
+  // Servicios largos: hora, hora+1, hora+2 tienen que existir (horas corridas)
+  if (!entraEnHorarios(hora, duracion, horariosDia)) {
+    return Response.json({ error: `Este servicio dura ${duracion} horas seguidas y no entra en ese horario. Elegí otro.` }, { status: 409 })
+  }
+
+  const horasARevisar = horasQueOcupa(hora, duracion)
+
+  // Bloqueos del barbero: día entero o alguna de las horas que ocupa el servicio
+  let bloqueos
+  try {
+    bloqueos = await getBloqueos(fecha)
+  } catch (err) {
+    console.error('[reserva POST] bloqueos', err)
+    return Response.json({ error: 'Error al verificar disponibilidad' }, { status: 500 })
+  }
+
+  if (bloqueos.diaEntero || horasARevisar.some(h => bloqueos.horas.includes(h))) {
+    return Response.json({ error: 'Ese horario no está disponible. Elegí otro.' }, { status: 409 })
+  }
+
+  // Choque con turnos existentes: cada turno ocupa sus horas reales
+  // (un turno de 3h a las 16:00 ocupa 16, 17 y 18)
+  const { data: existentes, error: errExistentes } = await supabase
     .from('turnos')
-    .select('id')
+    .select('hora, servicio')
     .eq('fecha', fecha)
-    .in('hora', horasARevisar)
     .eq('cancelado', false)
 
-  if (existentes && existentes.length > 0) {
+  if (errExistentes) {
+    console.error('[reserva POST] existentes', errExistentes)
+    return Response.json({ error: 'Error al verificar disponibilidad' }, { status: 500 })
+  }
+
+  const horasOcupadas = new Set()
+  existentes?.forEach(t => {
+    horasQueOcupa(t.hora, DURACIONES[t.servicio] || 1).forEach(h => horasOcupadas.add(h))
+  })
+
+  if (horasARevisar.some(h => horasOcupadas.has(h))) {
     return Response.json({ error: 'Ese horario ya fue reservado. Elegí otro.' }, { status: 409 })
   }
 
@@ -82,8 +95,8 @@ export async function POST(req) {
   const cancelLinkBarbero = `${baseUrl}/cancelar-barbero?token=${turno.token_cancelacion}`
   const mapsLink = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(direccion + ', Río Cuarto, Córdoba')}`
 
-  return Response.json({ 
-    success: true, 
+  return Response.json({
+    success: true,
     token: turno.token_cancelacion,
     cancelLink,
     cancelLinkBarbero,

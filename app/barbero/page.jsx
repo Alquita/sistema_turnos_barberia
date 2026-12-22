@@ -58,6 +58,19 @@ export default function Barbero() {
   const [datePickerOpen, setDatePickerOpen] = useState(false)
   const pickerRef = useRef(null)
 
+  // Bloqueos
+  const [bloqueos, setBloqueos] = useState([])
+  const [modalBloq, setModalBloq] = useState(false)
+  const [bloqFecha, setBloqFecha] = useState('')
+  const [bloqModo, setBloqModo] = useState('dia') // 'dia' | 'horas'
+  const [bloqHoras, setBloqHoras] = useState([])
+  const [bloqMotivo, setBloqMotivo] = useState('')
+  const [guardandoBloq, setGuardandoBloq] = useState(false)
+  const [bloqDatePickerOpen, setBloqDatePickerOpen] = useState(false)
+  const bloqPickerRef = useRef(null)
+  // Turnos que quedaron dentro de un bloqueo recién creado: { fecha, turnos }
+  const [turnosAfectados, setTurnosAfectados] = useState(null)
+
   const [msg, setMsg] = useState('')
   const [msgTipo, setMsgTipo] = useState('')
 
@@ -75,6 +88,9 @@ export default function Barbero() {
     function handleClick(e) {
       if (pickerRef.current && !pickerRef.current.contains(e.target)) {
         setDatePickerOpen(false)
+      }
+      if (bloqPickerRef.current && !bloqPickerRef.current.contains(e.target)) {
+        setBloqDatePickerOpen(false)
       }
     }
     document.addEventListener('mousedown', handleClick)
@@ -112,11 +128,14 @@ export default function Barbero() {
     Promise.all([
       fetch('/api/barbero/turnos', { headers }).then(r => r.json()),
       fetch('/api/barbero/excepciones', { headers }).then(r => r.json()),
-    ]).then(([t, e]) => {
+      fetch('/api/bloqueos', { headers }).then(r => r.json()),
+    ]).then(([t, e, b]) => {
       if (t.error) return mostrarMsg(t.error, 'error')
       if (e.error) return mostrarMsg(e.error, 'error')
+      if (b.error) return mostrarMsg(b.error, 'error')
       setTurnos(t.turnos || [])
       setExcepciones(e.excepciones || [])
+      setBloqueos(b.bloqueos || [])
     }).catch(() => mostrarMsg('Error de conexión al cargar datos', 'error'))
   }
 
@@ -154,6 +173,8 @@ export default function Barbero() {
     setToken(null)
     setTurnos([])
     setExcepciones([])
+    setBloqueos([])
+    setTurnosAfectados(null)
   }
 
   async function handleCancelar(turno) {
@@ -288,6 +309,101 @@ export default function Barbero() {
     else setExcCustomTarde('')
   }
 
+  // --- BLOQUEOS ---
+  function abrirModalBloq() {
+    setModalBloq(true)
+    setBloqFecha('')
+    setBloqModo('dia')
+    setBloqHoras([])
+    setBloqMotivo('')
+    setBloqDatePickerOpen(false)
+  }
+
+  function toggleBloqHora(h) {
+    setBloqHoras(prev =>
+      prev.includes(h) ? prev.filter(x => x !== h) : [...prev, h].sort()
+    )
+  }
+
+  async function handleGuardarBloq() {
+    if (!bloqFecha) return
+    if (bloqModo === 'horas' && bloqHoras.length === 0) return
+    setGuardandoBloq(true)
+    try {
+      const res = await fetch('/api/bloqueos', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          fecha: bloqFecha,
+          horas: bloqModo === 'dia' ? null : bloqHoras,
+          motivo: bloqMotivo,
+        }),
+      })
+      const data = await res.json()
+      if (data.success) {
+        mostrarMsg(`Bloqueo guardado para ${formatearFecha(bloqFecha)}`, 'success')
+        setModalBloq(false)
+        if (data.turnosAfectados?.length > 0) {
+          setTurnosAfectados({ fecha: bloqFecha, turnos: data.turnosAfectados })
+        }
+        if (data.errorTurnos) {
+          mostrarMsg('Bloqueo guardado, pero no se pudieron revisar los turnos de ese día', 'error')
+        }
+        cargarDatos()
+      } else {
+        mostrarMsg(data.error || 'Error al bloquear', 'error')
+      }
+    } catch {
+      mostrarMsg('Error de conexión al bloquear', 'error')
+    }
+    setGuardandoBloq(false)
+  }
+
+  async function handleDesbloquear(b) {
+    const texto = b.hora ? `las ${b.hora} del ${formatearFecha(b.fecha)}` : `el ${formatearFecha(b.fecha)} entero`
+    if (!confirm(`¿Desbloquear ${texto}?`)) return
+    try {
+      const res = await fetch('/api/bloqueos', {
+        method: 'DELETE',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`,
+        },
+        body: JSON.stringify({ id: b.id }),
+      })
+      const data = await res.json()
+      if (data.success) {
+        mostrarMsg('Desbloqueado', 'success')
+        cargarDatos()
+      } else {
+        mostrarMsg(data.error || 'Error al desbloquear', 'error')
+      }
+    } catch {
+      mostrarMsg('Error de conexión al desbloquear', 'error')
+    }
+  }
+
+  function linkWhatsApp(t) {
+    const numero = (t.telefono || '').replace(/\D/g, '')
+    const texto = `Hola ${t.nombre}, te escribo de Cepeha Fade Club por tu turno del ${formatearFecha(t.fecha)} a las ${t.hora}. Me surgió un imprevisto y no voy a poder en ese horario, ¿lo pasamos a otro día u hora?`
+    return `https://wa.me/${numero}?text=${encodeURIComponent(texto)}`
+  }
+
+  // Bloqueos agrupados por fecha (la API ya los devuelve ordenados)
+  const bloqueosPorFecha = bloqueos.reduce((acc, b) => {
+    if (!acc[b.fecha]) acc[b.fecha] = []
+    acc[b.fecha].push(b)
+    return acc
+  }, {})
+
+  // Estado de la fecha elegida en el modal de bloqueo
+  const bloqDelDia = bloqueos.filter(b => b.fecha === bloqFecha)
+  const diaYaBloqueado = bloqDelDia.some(b => b.hora === null)
+  const horasYaBloqueadas = bloqDelDia.filter(b => b.hora).map(b => b.hora)
+
   // --- LOGIN ---
   if (!token && !cargando) {
     return (
@@ -405,6 +521,52 @@ export default function Barbero() {
           )}
           <button onClick={() => { setModalExc(true); setExcFecha(''); setExcHorarios([]); setExcCustomManiana(''); setExcCustomTarde('') }} className={styles.addBtn}>
             + Agregar excepción
+          </button>
+        </div>
+
+        {/* Bloqueos */}
+        <div className={styles.card}>
+          <h2 className={styles.cardTitle}>🚫 Bloqueos</h2>
+          {bloqueos.length > 0 && (
+            <div className={styles.excList}>
+              {Object.entries(bloqueosPorFecha).map(([fecha, items]) => {
+                const diaEntero = items.find(b => b.hora === null)
+                const motivos = [...new Set(items.map(b => b.motivo).filter(Boolean))]
+                return (
+                  <div key={fecha} className={styles.excItem}>
+                    <span className={styles.excFecha}>{formatearFecha(fecha)}</span>
+                    <div className={styles.bloqInfo}>
+                      <div className={styles.excHorarios}>
+                        {diaEntero ? (
+                          <span className={styles.excHorarioTag}>Día entero</span>
+                        ) : (
+                          items.map(b => (
+                            <button
+                              key={b.id}
+                              type="button"
+                              onClick={() => handleDesbloquear(b)}
+                              className={styles.bloqHoraTag}
+                              title="Desbloquear este horario"
+                            >
+                              {b.hora} <span className={styles.bloqHoraX}>×</span>
+                            </button>
+                          ))
+                        )}
+                      </div>
+                      {motivos.length > 0 && (
+                        <span className={styles.bloqMotivo}>{motivos.join(' · ')}</span>
+                      )}
+                    </div>
+                    {diaEntero && (
+                      <button onClick={() => handleDesbloquear(diaEntero)} className={styles.excDeleteBtn} title="Desbloquear día">×</button>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          )}
+          <button onClick={abrirModalBloq} className={styles.addBtn}>
+            + Bloquear día u horario
           </button>
         </div>
 
@@ -579,6 +741,159 @@ export default function Barbero() {
               <button onClick={handleGuardarExc} disabled={!excFecha || excHorarios.length === 0} className={styles.modalBtnPrimary}>
                 Guardar
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Bloqueo */}
+      {modalBloq && (
+        <div className={styles.overlay} onClick={() => setModalBloq(false)}>
+          <div className={styles.modal} onClick={e => e.stopPropagation()}>
+            <h3 className={styles.modalTitle}>Bloquear día u horario</h3>
+
+            <div className={styles.modalField}>
+              <label className={styles.modalLabel}>Fecha</label>
+              <div className={styles.datePickerWrap}>
+                <button type="button" onClick={() => setBloqDatePickerOpen(!bloqDatePickerOpen)} className={styles.datePickerBtn}>
+                  <span className={styles.datePickerIcon}>📅</span>
+                  <span className={styles.datePickerText}>{bloqFecha ? formatearFecha(bloqFecha) : 'Elegí una fecha'}</span>
+                  <svg className={`${styles.datePickerChevron} ${bloqDatePickerOpen ? styles.datePickerChevronOpen : ''}`} width="10" height="6" viewBox="0 0 10 6" fill="none">
+                    <path d="M1 1L5 5L9 1" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/>
+                  </svg>
+                </button>
+                {bloqDatePickerOpen && (
+                  <div className={styles.datePickerPopup} ref={bloqPickerRef}>
+                    <div className={styles.datePickerGrid}>
+                      {fechas.map(f => {
+                        const d = new Date(f + 'T00:00:00')
+                        const tieneBloqueo = bloqueos.some(b => b.fecha === f)
+                        return (
+                          <button
+                            key={f}
+                            type="button"
+                            onClick={() => { setBloqFecha(f); setBloqHoras([]); setBloqDatePickerOpen(false) }}
+                            className={`${styles.datePickerFechaBtn} ${bloqFecha === f ? styles.datePickerFechaBtnActive : ''} ${tieneBloqueo ? styles.datePickerFechaBtnExc : ''}`}
+                          >
+                            <span className={styles.datePickerFechaDia}>{DIAS_ES[d.getDay()]}</span>
+                            <span className={styles.datePickerFechaNum}>{d.getDate()}</span>
+                            <span className={styles.datePickerFechaMes}>{MESES_ES[d.getMonth()]}</span>
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {bloqFecha && diaYaBloqueado && (
+              <p className={styles.bloqAviso}>Este día ya está bloqueado entero. Si querés cambiarlo, desbloquealo desde la lista.</p>
+            )}
+
+            {bloqFecha && !diaYaBloqueado && (
+              <>
+                <div className={styles.modalField}>
+                  <label className={styles.modalLabel}>Qué bloquear</label>
+                  <div className={styles.modalHorarios}>
+                    <button
+                      type="button"
+                      onClick={() => setBloqModo('dia')}
+                      className={`${styles.modalHorarioBtn} ${bloqModo === 'dia' ? styles.modalHorarioBtnSelected : ''}`}
+                    >
+                      Día entero
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setBloqModo('horas')}
+                      className={`${styles.modalHorarioBtn} ${bloqModo === 'horas' ? styles.modalHorarioBtnSelected : ''}`}
+                    >
+                      Algunos horarios
+                    </button>
+                  </div>
+                </div>
+
+                {bloqModo === 'horas' && (
+                  <div className={styles.modalField}>
+                    <label className={styles.modalLabel}>Horarios</label>
+                    <div className={styles.modalHorarios}>
+                      {obtenerHorariosParaFecha(bloqFecha).map(h => {
+                        const yaBloqueada = horasYaBloqueadas.includes(h)
+                        return (
+                          <button
+                            key={h}
+                            type="button"
+                            disabled={yaBloqueada}
+                            onClick={() => toggleBloqHora(h)}
+                            className={`${styles.modalHorarioBtn} ${bloqHoras.includes(h) ? styles.modalHorarioBtnSelected : ''} ${yaBloqueada ? styles.modalHorarioBtnBloqueado : ''}`}
+                            title={yaBloqueada ? 'Ya está bloqueado' : ''}
+                          >
+                            {h}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                <div className={styles.modalField}>
+                  <label className={styles.modalLabel}>Motivo (opcional)</label>
+                  <input
+                    type="text"
+                    value={bloqMotivo}
+                    onChange={e => setBloqMotivo(e.target.value)}
+                    placeholder="Ej: turno médico, viaje..."
+                    maxLength={200}
+                    className={styles.modalInput}
+                  />
+                </div>
+              </>
+            )}
+
+            <div className={styles.modalActions}>
+              <button onClick={() => setModalBloq(false)} className={styles.modalBtnCancel}>Cancelar</button>
+              <button
+                onClick={handleGuardarBloq}
+                disabled={guardandoBloq || !bloqFecha || diaYaBloqueado || (bloqModo === 'horas' && bloqHoras.length === 0)}
+                className={styles.modalBtnPrimary}
+              >
+                {guardandoBloq ? 'Guardando...' : 'Bloquear'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Aviso de turnos que quedaron dentro del bloqueo */}
+      {turnosAfectados && (
+        <div className={styles.overlay}>
+          <div className={styles.modal} onClick={e => e.stopPropagation()}>
+            <h3 className={styles.modalTitle}>⚠️ Hay turnos reservados</h3>
+            <p className={styles.bloqAviso}>
+              El bloqueo del {formatearFecha(turnosAfectados.fecha)} se guardó, pero estos turnos siguen activos. No se cancelaron: avisales y reprogramalos o cancelalos desde la lista.
+            </p>
+            <div className={styles.excList}>
+              {turnosAfectados.turnos.map(t => (
+                <div key={t.id} className={styles.excItem}>
+                  <div className={styles.bloqInfo}>
+                    <span className={styles.excFecha}>{t.nombre}</span>
+                    <span className={styles.bloqMotivo}>
+                      {t.hora} · {SERVICIOS.find(s => s.id === t.servicio)?.nombre || t.servicio}
+                    </span>
+                  </div>
+                  <a
+                    href={linkWhatsApp(t)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className={styles.waBtn}
+                  >
+                    WhatsApp
+                  </a>
+                </div>
+              ))}
+            </div>
+            <div className={styles.modalActions}>
+              <button onClick={() => setTurnosAfectados(null)} className={styles.modalBtnPrimary}>Listo</button>
             </div>
           </div>
         </div>
