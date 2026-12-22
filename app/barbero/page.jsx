@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useRef } from 'react'
 import emailjs from '@emailjs/browser'
+import { getHorariosDefault, proximasFechas, esDiaLaboral } from '../../lib/slots'
 import styles from './barbero.module.css'
 
 const SERVICE_ID = process.env.NEXT_PUBLIC_EMAILJS_SERVICE_ID
@@ -23,15 +24,6 @@ const MESES_ES = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep',
 function formatearFecha(fecha) {
   const d = new Date(fecha + 'T00:00:00')
   return `${DIAS_ES[d.getDay()]} ${d.getDate()} ${MESES_ES[d.getMonth()]}`
-}
-
-function getHorariosDefault(fecha) {
-  const dia = new Date(fecha + 'T00:00:00').getDay()
-  const horariosTarde = ['16:00', '17:00', '18:00', '19:00', '20:00']
-  const horariosMañana = ['08:00', '09:00', '10:00', '11:00']
-  if (dia === 6) return ['08:00', '09:00', '10:00', '11:00', '14:00', '15:00']
-  if (dia === 2 || dia === 4) return [...horariosMañana, ...horariosTarde]
-  return horariosTarde
 }
 
 export default function Barbero() {
@@ -74,15 +66,8 @@ export default function Barbero() {
   const [msg, setMsg] = useState('')
   const [msgTipo, setMsgTipo] = useState('')
 
-  const hoy = new Date()
-  const fechas = []
-  for (let i = 0; i < 30; i++) {
-    const d = new Date(hoy)
-    d.setDate(hoy.getDate() + i)
-    if (d.getDay() >= 2 && d.getDay() <= 6) {
-      fechas.push(d.toISOString().split('T')[0])
-    }
-  }
+  // Próximos 30 días laborales (lunes a sábado), en hora argentina
+  const fechas = proximasFechas(30).filter(esDiaLaboral)
 
   useEffect(() => {
     function handleClick(e) {

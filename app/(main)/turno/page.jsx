@@ -4,7 +4,7 @@ import { useState, useEffect, useRef } from 'react'
 import emailjs from '@emailjs/browser'
 import toast from 'react-hot-toast'
 import { supabase } from '../../../lib/supabase'
-import { horasQueOcupa } from '../../../lib/slots'
+import { horasQueOcupa, getHorariosDefault, proximasFechas, esDiaLaboral } from '../../../lib/slots'
 import styles from './turno.module.css'
 
 const SERVICIOS = [
@@ -49,14 +49,7 @@ function esTurnoDeshabilitado(fechaTurno, horaTurno) {
 function getHorariosParaDia(fecha, excepcionesMap = {}) {
   if (!fecha) return []
   if (excepcionesMap[fecha]) return excepcionesMap[fecha]
-  const dia = new Date(fecha + 'T00:00:00').getDay()
-  const esDiaHabil = dia >= 2 && dia <= 6
-  if (!esDiaHabil) return []
-  const horariosTarde = ['16:00', '17:00', '18:00', '19:00', '20:00']
-  const horariosMañana = ['08:00', '09:00', '10:00', '11:00']
-  if (dia === 6) return ['08:00', '09:00', '10:00', '11:00', '14:00', '15:00']
-  if (dia === 2 || dia === 4) return [...horariosMañana, ...horariosTarde]
-  return horariosTarde
+  return getHorariosDefault(fecha)
 }
 
 // bloqueos = { dias: Set de fechas bloqueadas enteras, horas: { [fecha]: ['HH:MM'] } }
@@ -64,20 +57,17 @@ const BLOQUEOS_VACIOS = { dias: new Set(), horas: {} }
 
 function getFechasDisponibles(excepcionesMap = {}, bloqueos = BLOQUEOS_VACIOS) {
   const fechas = []
-  const ahora = getNowArgentina()
-  for (let i = 0; i < 14; i++) {
-    const d = new Date(ahora)
-    d.setDate(ahora.getDate() + i)
-    const dia = d.getDay()
-    if (dia >= 2 && dia <= 6) {
-      const fecha = d.toISOString().split('T')[0]
-      // Día bloqueado entero: no aparece
-      if (bloqueos.dias.has(fecha)) continue
-      const horarios = getHorariosParaDia(fecha, excepcionesMap)
-      const horasBloqueadas = bloqueos.horas[fecha] || []
-      const hayDisponibles = horarios.some(h => !esTurnoDeshabilitado(fecha, h) && !horasBloqueadas.includes(h))
-      if (hayDisponibles) fechas.push(fecha)
-    }
+  // El día de la semana sale del mismo string de la fecha (antes se mezclaba
+  // getDay() local con toISOString() en UTC y de noche se corrían los días)
+  for (const fecha of proximasFechas(14)) {
+    // Lunes a sábado
+    if (!esDiaLaboral(fecha)) continue
+    // Día bloqueado entero: no aparece
+    if (bloqueos.dias.has(fecha)) continue
+    const horarios = getHorariosParaDia(fecha, excepcionesMap)
+    const horasBloqueadas = bloqueos.horas[fecha] || []
+    const hayDisponibles = horarios.some(h => !esTurnoDeshabilitado(fecha, h) && !horasBloqueadas.includes(h))
+    if (hayDisponibles) fechas.push(fecha)
   }
   return fechas
 }
@@ -97,14 +87,12 @@ async function traerOcupados(fecha) {
 
 // Bloqueos del barbero para los próximos 14 días (solo fecha y hora son públicas)
 async function traerBloqueos() {
-  const hoy = getNowArgentina()
-  const hasta = new Date(hoy)
-  hasta.setDate(hoy.getDate() + 13)
+  const rango = proximasFechas(14)
   const { data, error } = await supabase
     .from('bloqueos')
     .select('fecha, hora')
-    .gte('fecha', hoy.toISOString().split('T')[0])
-    .lte('fecha', hasta.toISOString().split('T')[0])
+    .gte('fecha', rango[0])
+    .lte('fecha', rango[rango.length - 1])
   if (error) throw error
 
   const dias = new Set()
@@ -356,7 +344,7 @@ export default function Turno() {
         <div className={styles.header}>
           <span className={styles.badge}>✂ Nuevo turno</span>
           <h1 className={styles.title}>Reservá tu turno</h1>
-          <p className={styles.sub}>Martes a Sábados · Río Cuarto</p>
+          <p className={styles.sub}>Lunes a Sábados · Río Cuarto</p>
         </div>
 
         <form onSubmit={handleSubmit} className={styles.form}>
